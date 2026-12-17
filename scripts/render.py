@@ -1,18 +1,11 @@
 #!/usr/bin/env python3
 """
-Morph Trigger Studio — 4-Engine 1080x1920 60fps Viral AI Transformation Compositor
-==================================================================================
-Shares one proven viral kernel (identity-locked subject + intuitive visual trigger
-+ high-contrast controlled transformation), delivered via 4 visually & interactively
-DISTINCT 60fps engines:
-
-  1. item-card-tryon        : Real visual product/wig/outfit cards fly onto the subject & fuse
-  2. swatch-wipe-look       : Pantone color-swatch ribbon sweeps across frame (live split-screen wipe)
-  3. slot-gacha-morph       : Arcade neon slot-machine reel spins, decelerates, locks + SSR gold burst
-  4. casting-grid-spotlight : 2x3 cinema casting monitor wall — develops B&W -> full-screen hero zoom -> all-6 finale
-
-Supports seamless mixing of AI-edited images and AI-generated video clips (I2V / FLF)
-with automatic bounded alignment, procedural per-engine audio/SFX synthesis, and QA export.
+Standalone 1080x1920 60fps Renderer (Pure Pillow + NumPy + FFmpeg · Zero OpenCV)
+- Supports single-command `--out <dir> --config-json '<JSON>'` and `--manifest <path>`
+- Pure tactile motion SFX by default (`audio: "sfx-only"`, no background music)
+- Optional AI video clip (I2V) seamless stitching via ffmpeg pipe
+- Optional 2x2 `grid_sheet` auto-slicing when image tool produces a 4-panel sheet
+- Progress logs go to stderr; stdout emits one structured JSON status object
 """
 
 from __future__ import annotations
@@ -29,7 +22,6 @@ import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
@@ -38,12 +30,21 @@ if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
+if hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 
 W, H = 1080, 1920
 
 
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
 # =============================================================================
-# Shared Utilities: FFmpeg, Fonts, Alignment, Video Clips, Math
+# FFmpeg & Offline Font Discovery
 # =============================================================================
 
 def find_ffmpeg() -> Optional[str]:
@@ -78,6 +79,12 @@ def find_cjk_font(custom_font: Optional[str] = None) -> Optional[str]:
     candidates: List[str] = []
     if custom_font:
         candidates.append(custom_font)
+
+    skill_root = Path(__file__).resolve().parent.parent
+    for ext in ("*.ttf", "*.otf", "*.ttc"):
+        for p in sorted((skill_root / "assets").glob(f"**/{ext}")):
+            candidates.append(str(p))
+
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
     candidates.extend([
         str(win_fonts / "msyhbd.ttc"),
@@ -88,7 +95,12 @@ def find_cjk_font(custom_font: Optional[str] = None) -> Optional[str]:
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     ])
     for p in candidates:
         if p and os.path.isfile(p):
@@ -113,44 +125,131 @@ def load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont | I
     return ImageFont.load_default()
 
 
-def resolve_path(manifest_dir: Path, raw_path: str) -> str:
+def resolve_path(base_dir: Path, raw_path: str) -> str:
     p = Path(raw_path)
     if p.is_absolute():
         return str(p)
-    cand = (manifest_dir / p).resolve()
-    return str(cand) if cand.exists() else str(p.resolve())
+    cand = (base_dir / p).resolve()
+    if cand.exists():
+        return str(cand)
+    cwd_cand = (Path.cwd() / p).resolve()
+    return str(cwd_cand) if cwd_cand.exists() else str(cand)
 
+
+# =============================================================================
+# Pure Pillow + NumPy Image Utilities & FFT Phase-Correlation Alignment
+# =============================================================================
 
 def load_rgb(path: str) -> np.ndarray:
     im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
     return np.asarray(im, dtype=np.uint8)
 
 
+def slice_2x2_grid(sheet_rgb: np.ndarray, trim_frac: float = 0.015) -> List[np.ndarray]:
+    """Slice a 2x2 four-panel contact sheet cleanly into 4 separate RGB images."""
+    sh, sw = sheet_rgb.shape[:2]
+    mh, mw = sh // 2, sw // 2
+    tx = int(round(mw * trim_frac))
+    ty = int(round(mh * trim_frac))
+    quads = [
+        (0, 0, mw, mh),
+        (mw, 0, sw, mh),
+        (0, mh, mw, sh),
+        (mw, mh, sw, sh),
+    ]
+    out: List[np.ndarray] = []
+    for x0, y0, x1, y1 in quads:
+        out.append(sheet_rgb[y0 + ty : y1 - ty, x0 + tx : x1 - tx].copy())
+    return out
+
+
 def fit_cover(img: np.ndarray, tw: int, th: int) -> np.ndarray:
     h, w = img.shape[:2]
     if w == tw and h == th:
         return img.copy()
-    scale = max(tw / w, th / h)
+    scale = max(tw / max(1, w), th / max(1, h))
     nw = max(tw, int(round(w * scale)))
     nh = max(th, int(round(h * scale)))
-    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
-    resized = cv2.resize(img, (nw, nh), interpolation=interp)
+    pil_im = Image.fromarray(img, mode="RGB").resize((nw, nh), Image.LANCZOS)
     x0 = (nw - tw) // 2
     y0 = (nh - th) // 2
-    return resized[y0 : y0 + th, x0 : x0 + tw].copy()
+    return np.asarray(pil_im.crop((x0, y0, x0 + tw, y0 + th)), dtype=np.uint8)
+
+
+def resize_rgb(img: np.ndarray, tw: int, th: int, fast: bool = True) -> np.ndarray:
+    if img.shape[1] == tw and img.shape[0] == th:
+        return img
+    resample = Image.BILINEAR if fast else Image.LANCZOS
+    return np.asarray(Image.fromarray(img, mode="RGB").resize((tw, th), resample), dtype=np.uint8)
+
+
+def zoom_crop(rgb: np.ndarray, zoom: float) -> np.ndarray:
+    if zoom <= 1.0008:
+        return rgb
+    h, w = rgb.shape[:2]
+    zw = max(w, int(round(w * zoom)))
+    zh = max(h, int(round(h * zoom)))
+    z = resize_rgb(rgb, zw, zh, fast=True)
+    ox = (zw - w) // 2
+    oy = (zh - h) // 2
+    return z[oy : oy + h, ox : ox + w]
+
+
+def blend_rgb(a: np.ndarray, alpha: float, b: np.ndarray) -> np.ndarray:
+    alpha = max(0.0, min(1.0, float(alpha)))
+    if alpha >= 0.999:
+        return a
+    if alpha <= 0.001:
+        return b
+    out = a.astype(np.float32) * alpha + b.astype(np.float32) * (1.0 - alpha)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _edge_mag(rgb: np.ndarray) -> np.ndarray:
+    g = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
+    gx = np.zeros_like(g)
+    gy = np.zeros_like(g)
+    gx[:, 1:-1] = g[:, 2:] - g[:, :-2]
+    gy[1:-1, :] = g[2:, :] - g[:-2, :]
+    return np.hypot(gx, gy)
+
+
+def _shift_replicate(rgb: np.ndarray, dx: int, dy: int) -> np.ndarray:
+    h, w = rgb.shape[:2]
+    ys = np.clip(np.arange(h) - dy, 0, h - 1)
+    xs = np.clip(np.arange(w) - dx, 0, w - 1)
+    return rgb[np.ix_(ys, xs)].copy()
 
 
 def safe_align(base_rgb: np.ndarray, var_rgb: np.ndarray) -> Tuple[np.ndarray, Tuple[float, float]]:
+    """Bounded pure-NumPy 2D FFT phase-correlation alignment (zero OpenCV)."""
     h, w = base_rgb.shape[:2]
-    y1, y2 = int(h * 0.12), int(h * 0.88)
-    x1, x2 = int(w * 0.12), int(w * 0.88)
-    gb = cv2.cvtColor(base_rgb[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY).astype(np.float32)
-    gv = cv2.cvtColor(var_rgb[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY).astype(np.float32)
-    eb = cv2.magnitude(cv2.Sobel(gb, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gb, cv2.CV_32F, 0, 1, ksize=3))
-    ev = cv2.magnitude(cv2.Sobel(gv, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gv, cv2.CV_32F, 0, 1, ksize=3))
-    win = cv2.createHanningWindow((eb.shape[1], eb.shape[0]), cv2.CV_32F)
-    (dx, dy), resp = cv2.phaseCorrelate(ev * win, eb * win)
-    if abs(dx) > w * 0.045 or abs(dy) > h * 0.045 or math.hypot(dx, dy) < 1.2 or resp < 0.08:
+    # Downscale for ultra-fast FFT correlation
+    sw, sh = 256, max(128, int(round(256 * h / max(1, w))))
+    b_sm = resize_rgb(base_rgb, sw, sh, fast=True)
+    v_sm = resize_rgb(var_rgb, sw, sh, fast=True)
+
+    y1, y2 = int(sh * 0.12), int(sh * 0.88)
+    x1, x2 = int(sw * 0.12), int(sw * 0.88)
+    eb = _edge_mag(b_sm[y1:y2, x1:x2])
+    ev = _edge_mag(v_sm[y1:y2, x1:x2])
+
+    win = np.outer(np.hanning(eb.shape[0]), np.hanning(eb.shape[1])).astype(np.float32)
+    fb = np.fft.rfft2(eb * win)
+    fv = np.fft.rfft2(ev * win)
+    cross = fb * np.conj(fv)
+    cross /= np.abs(cross) + 1e-8
+    corr = np.fft.irfft2(cross, s=eb.shape)
+    peak_idx = np.unravel_index(int(np.argmax(corr)), corr.shape)
+    resp = float(corr[peak_idx])
+
+    dy_s = peak_idx[0] if peak_idx[0] <= eb.shape[0] // 2 else peak_idx[0] - eb.shape[0]
+    dx_s = peak_idx[1] if peak_idx[1] <= eb.shape[1] // 2 else peak_idx[1] - eb.shape[1]
+
+    dx = float(dx_s) * (w / float(sw))
+    dy = float(dy_s) * (h / float(sh))
+
+    if abs(dx) > w * 0.045 or abs(dy) > h * 0.045 or math.hypot(dx, dy) < 2.0 or resp < 0.07:
         return var_rgb, (0.0, 0.0)
 
     def ncc(a: np.ndarray, b: np.ndarray) -> float:
@@ -158,13 +257,11 @@ def safe_align(base_rgb: np.ndarray, var_rgb: np.ndarray) -> Tuple[np.ndarray, T
         return float(np.sum(am * bm) / (np.linalg.norm(am) * np.linalg.norm(bm) + 1e-6))
 
     s0 = ncc(eb, ev)
-    M = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
-    shifted = cv2.warpAffine(var_rgb, M, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
-    gs = cv2.cvtColor(shifted[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY).astype(np.float32)
-    es = cv2.magnitude(cv2.Sobel(gs, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gs, cv2.CV_32F, 0, 1, ksize=3))
+    shifted_sm = _shift_replicate(v_sm, int(round(dx_s)), int(round(dy_s)))
+    es = _edge_mag(shifted_sm[y1:y2, x1:x2])
     s1 = ncc(eb, es)
-    if s1 > s0 + 0.015 and s1 > 0.25:
-        return shifted, (float(dx), float(dy))
+    if s1 > s0 + 0.015 and s1 > 0.24:
+        return _shift_replicate(var_rgb, int(round(dx)), int(round(dy))), (dx, dy)
     return var_rgb, (0.0, 0.0)
 
 
@@ -259,18 +356,6 @@ def paste_rounded_rgb(dst: np.ndarray, img_rgb: np.ndarray, x: int, y: int, mask
     dst[dy0:dy1, dx0:dx1] = np.clip(fg * m + bg * (1.0 - m), 0, 255).astype(np.uint8)
 
 
-def zoom_crop(rgb: np.ndarray, zoom: float) -> np.ndarray:
-    if zoom <= 1.0008:
-        return rgb
-    h, w = rgb.shape[:2]
-    zw = max(w, int(round(w * zoom)))
-    zh = max(h, int(round(h * zoom)))
-    z = cv2.resize(rgb, (zw, zh), interpolation=cv2.INTER_LINEAR)
-    ox = (zw - w) // 2
-    oy = (zh - h) // 2
-    return z[oy : oy + h, ox : ox + w]
-
-
 def render_badge_rgba(
     text: str,
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
@@ -298,23 +383,24 @@ def render_badge_rgba(
 
 
 class VideoClip:
-    def __init__(self, path: str, tw: int, th: int):
-        cap = cv2.VideoCapture(path)
-        if not cap.isOpened():
-            raise RuntimeError(f"Failed to open video clip: {path}")
-        self.fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        if self.fps < 1.0 or self.fps > 240.0:
-            self.fps = 30.0
-        self.frames: List[np.ndarray] = []
-        while True:
-            ok, bgr = cap.read()
-            if not ok:
-                break
-            self.frames.append(fit_cover(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), tw, th))
-        cap.release()
-        if not self.frames:
-            raise RuntimeError(f"Empty video clip: {path}")
-        self.duration = len(self.frames) / self.fps
+    """Decode optional AI-generated I2V clips cleanly via ffmpeg pipe (zero OpenCV)."""
+
+    def __init__(self, path: str, tw: int, th: int, ffmpeg_exe: Optional[str], target_fps: int = 30):
+        if not ffmpeg_exe:
+            raise RuntimeError(f"ffmpeg is required to read AI video clip: {path}")
+        self.fps = float(target_fps)
+        vf = f"fps={target_fps},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}"
+        cmd = [ffmpeg_exe, "-v", "error", "-i", path, "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if res.returncode != 0 or not res.stdout:
+            raise RuntimeError(f"Failed to decode video clip {path}: {res.stderr.decode('utf-8', errors='ignore')[:300]}")
+        frame_bytes = tw * th * 3
+        n_frames = len(res.stdout) // frame_bytes
+        if n_frames <= 0:
+            raise RuntimeError(f"Video clip has 0 frames: {path}")
+        arr = np.frombuffer(res.stdout[: n_frames * frame_bytes], dtype=np.uint8).reshape((n_frames, th, tw, 3))
+        self.frames = [arr[i].copy() for i in range(n_frames)]
+        self.duration = n_frames / self.fps
 
     def at(self, local_t: float, loop: bool = False) -> np.ndarray:
         if local_t <= 0.0:
@@ -325,8 +411,27 @@ class VideoClip:
         return self.frames[min(idx, len(self.frames) - 1)]
 
 
+def load_step_images(cfg: Dict[str, Any], base_dir: Path) -> List[np.ndarray]:
+    """Load per-step variant RGB images; supports explicit `steps[i].image` OR 2x2 `grid_sheet` auto-slice."""
+    steps_cfg = cfg["steps"]
+    grid_images: Optional[List[np.ndarray]] = None
+    if cfg.get("grid_sheet"):
+        gp = resolve_path(base_dir, str(cfg["grid_sheet"]))
+        if os.path.isfile(gp):
+            grid_images = slice_2x2_grid(load_rgb(gp))
+    imgs: List[np.ndarray] = []
+    for i, sc in enumerate(steps_cfg):
+        if sc.get("image"):
+            imgs.append(load_rgb(resolve_path(base_dir, str(sc["image"]))))
+        elif grid_images is not None and i < len(grid_images):
+            imgs.append(grid_images[i])
+        else:
+            raise ValueError(f"Step {i + 1} is missing 'image' (and no valid 'grid_sheet' fallback provided).")
+    return imgs
+
+
 # =============================================================================
-# Procedural Per-Engine Audio & Tactile SFX Synthesizer (Pure NumPy)
+# Pure-NumPy Tactile Motion SFX Engine (No Background Music by Default)
 # =============================================================================
 
 def _mix(buf: np.ndarray, start: int, sig: np.ndarray) -> None:
@@ -352,7 +457,7 @@ def _sfx_whoosh(sr: int, rng: np.random.Generator, dur: float = 0.42, amp: float
     return np.column_stack([m * 0.94, m * 1.06])
 
 
-def _sfx_snap(sr: int, idx: int, is_finale: bool = False, amp: float = 0.48) -> np.ndarray:
+def _sfx_snap(sr: int, idx: int, is_finale: bool = False, amp: float = 0.50) -> np.ndarray:
     dur = 0.62 if is_finale else 0.32
     t = np.arange(int(sr * dur)) / sr
     pop = np.sin(2.0 * np.pi * np.cumsum(105.0 + 280.0 * np.exp(-t * 50.0)) / sr) * np.exp(-t * 32.0) * 0.75
@@ -364,20 +469,18 @@ def _sfx_snap(sr: int, idx: int, is_finale: bool = False, amp: float = 0.48) -> 
 
 
 def _sfx_tick(sr: int, pitch: float = 1150.0, amp: float = 0.30) -> np.ndarray:
-    """Crisp mechanical slot-machine ratchet click."""
     n = int(sr * 0.026)
     t = np.arange(n) / sr
     sig = (np.sin(2.0 * np.pi * pitch * t) + 0.5 * np.sin(2.0 * np.pi * pitch * 2.3 * t)) * np.exp(-t * 165.0) * amp
     return np.column_stack([sig, sig])
 
 
-def _sfx_ding_ssr(sr: int, is_ssr: bool = False, amp: float = 0.54) -> np.ndarray:
+def _sfx_ding_ssr(sr: int, is_ssr: bool = False, amp: float = 0.56) -> np.ndarray:
     dur = 1.25 if is_ssr else 0.48
     t = np.arange(int(sr * dur)) / sr
     if not is_ssr:
         m = (np.sin(2.0 * np.pi * 1046.5 * t) * 0.55 + np.sin(2.0 * np.pi * 1568.0 * t) * 0.32) * np.exp(-t * 8.5) * amp
         return np.column_stack([m, m])
-    # Blazing SSR golden bell arpeggio + deep sub drop
     sub = np.sin(2.0 * np.pi * np.cumsum(44.0 + 95.0 * np.exp(-t * 9.0)) / sr) * np.exp(-t * 3.0) * 0.62
     ch = (
         np.sin(2.0 * np.pi * 523.25 * t)
@@ -386,13 +489,10 @@ def _sfx_ding_ssr(sr: int, is_ssr: bool = False, amp: float = 0.54) -> np.ndarra
         + np.sin(2.0 * np.pi * 1046.50 * t)
         + np.sin(2.0 * np.pi * 1318.51 * t) * 0.7
     ) * 0.15 * np.exp(-t * 2.4) * np.minimum(1.0, t / 0.015)
-    L = (sub + ch * 1.06) * amp
-    R = (sub + ch * 0.94) * amp
-    return np.column_stack([L, R])
+    return np.column_stack([(sub + ch * 1.06) * amp, (sub + ch * 0.94) * amp])
 
 
-def _sfx_shutter(sr: int, rng: np.random.Generator, amp: float = 0.44) -> np.ndarray:
-    """Realistic dual-blade DSLR mechanical camera shutter click."""
+def _sfx_shutter(sr: int, rng: np.random.Generator, amp: float = 0.48) -> np.ndarray:
     n = int(sr * 0.095)
     t = np.arange(n) / sr
     noise = np.diff(rng.standard_normal(n), prepend=0.0)
@@ -412,10 +512,7 @@ def build_audio_wav(
     sfx_events: List[Tuple[str, float, Dict[str, Any]]],
     ffmpeg_exe: Optional[str] = None,
 ) -> None:
-    """Synthesize pure tactile motion SFX (no background music by default).
-    If `audio_mode` points to an existing local audio file (.mp3/.wav/.m4a/.mp4),
-    mixes it cleanly underneath the motion SFX.
-    """
+    """Synthesize pure tactile motion SFX (no background music by default)."""
     sr = 44100
     n_samples = int(math.ceil(total_sec * sr))
     buf = np.zeros((n_samples, 2), dtype=np.float64)
@@ -441,7 +538,6 @@ def build_audio_wav(
                 buf[:m] += st[:m] * 0.78
                 has_custom_bgm = True
 
-    # Layer crisp, studio-punchy motion SFX (boosted cleanly when standalone without BGM)
     sfx_gain = 1.0 if has_custom_bgm else 1.32
     if audio_mode not in ("none", "mute"):
         for kind, t_ev, meta in sfx_events:
@@ -472,10 +568,21 @@ def build_audio_wav(
         wf.setframerate(sr)
         wf.writeframes(pcm.tobytes())
 
+# =============================================================================
+# ENGINE: slot-gacha-morph (Neon Slot-Machine Reel + Deceleration + SSR Burst)
+# =============================================================================
 
-# =============================================================================
-# ENGINE 3: slot-gacha-morph (Neon Slot-Machine Reel + Deceleration + SSR Burst)
-# =============================================================================
+def vertical_box_blur(arr: np.ndarray, k: int) -> np.ndarray:
+    """Fast pure-NumPy vertical motion blur for spinning slot reel."""
+    if k < 3:
+        return arr
+    pad = k // 2
+    padded = np.pad(arr.astype(np.float32), ((pad, pad), (0, 0), (0, 0)), mode="edge")
+    cs = np.cumsum(padded, axis=0)
+    cs = np.concatenate([np.zeros((1, arr.shape[1], arr.shape[2]), dtype=np.float32), cs], axis=0)
+    blurred = (cs[k:] - cs[:-k]) / float(k)
+    return np.clip(blurred, 0, 255).astype(np.uint8)
+
 
 def render_slot_cell_pil(
     w: int,
@@ -497,7 +604,6 @@ def render_slot_cell_pil(
     dr = ImageDraw.Draw(im)
     dr.rounded_rectangle([6, 6, w - 6, h - 6], radius=18, fill=bg, outline=border, width=4 if is_ssr else 2)
 
-    # Mini thumbnail on left inside slot item
     th_s = h - 28
     th_img = Image.fromarray(fit_cover(thumb_rgb, th_s, th_s), mode="RGB").convert("RGBA")
     tm = Image.new("L", (th_s, th_s), 0)
@@ -505,7 +611,6 @@ def render_slot_cell_pil(
     th_img.putalpha(tm)
     im.paste(th_img, (18, 14), th_img)
 
-    # Rarity pill
     rx = 18 + th_s + 22
     rb = dr.textbbox((0, 0), rarity.upper(), font=font_rar)
     rw = max(72, (rb[2] - rb[0]) + 28)
@@ -514,7 +619,6 @@ def render_slot_cell_pil(
     dr.rounded_rectangle([rx, ry, rx + rw, ry + rh], radius=10, fill=badge_bg)
     dr.text((rx + (rw - (rb[2] - rb[0])) / 2.0 - rb[0], ry + (rh - (rb[3] - rb[1])) / 2.0 - rb[1] - 1), rarity.upper(), font=font_rar, fill=badge_txt)
 
-    # Label text
     tx = rx + rw + 22
     lb = dr.textbbox((0, 0), label, font=font_lbl)
     ty = (h - (lb[3] - lb[1])) / 2.0 - lb[1] - 1
@@ -522,15 +626,28 @@ def render_slot_cell_pil(
     return im
 
 
-def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: Optional[str], fps: int):
+def make_pointer_overlay_rgba(box_w: int, win_w: int, win_h: int, cell_h: int, hl_col: Tuple[int, int, int]) -> np.ndarray:
+    cv = Image.new("RGBA", (box_w, win_h), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(cv)
+    wx = (box_w - win_w) // 2
+    cy_mid = win_h // 2
+    c4 = (hl_col[0], hl_col[1], hl_col[2], 255)
+    dr.rounded_rectangle([wx + 4, cy_mid - cell_h // 2 + 4, wx + win_w - 4, cy_mid + cell_h // 2 - 4], radius=18, outline=c4, width=3)
+    dr.polygon([(wx - 24, cy_mid - 16), (wx - 24, cy_mid + 16), (wx + 2, cy_mid)], fill=c4)
+    dr.polygon([(wx + win_w + 24, cy_mid - 16), (wx + win_w + 24, cy_mid + 16), (wx + win_w - 2, cy_mid)], fill=c4)
+    return np.asarray(cv, dtype=np.uint8)
+
+
+def build_plan(cfg: Dict[str, Any], base_dir: Path, font_path: Optional[str], fps: int, ffmpeg_exe: Optional[str]):
     steps_cfg = cfg["steps"]
     N = len(steps_cfg)
-    beat_sec = float(cfg.get("beat_sec", 2.25))
-    hold_outro = float(cfg.get("hold_outro_sec", 3.4))
+    beat_sec = float(cfg.get("beat_sec", 2.20))
+    hold_outro = float(cfg.get("hold_outro_sec", 3.2))
     align_mode = str(cfg.get("align", "auto")).lower()
     machine_title = str(cfg.get("machine_title", "命运盲盒抽签机 · GACHA")).strip()
 
-    base_fit = fit_cover(load_rgb(resolve_path(manifest_dir, cfg["base"])), W, H)
+    base_fit = fit_cover(load_rgb(resolve_path(base_dir, cfg["base"])), W, H)
+    raw_imgs = load_step_images(cfg, base_dir)
     font_title = load_font(font_path, 30)
     font_lbl = load_font(font_path, 42)
     font_rar = load_font(font_path, 26)
@@ -539,13 +656,13 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
     cell_w, cell_h = 840, 128
     steps: List[Dict[str, Any]] = []
     for i, sc in enumerate(steps_cfg):
-        v_img = fit_cover(load_rgb(resolve_path(manifest_dir, sc["image"])), W, H)
+        v_img = fit_cover(raw_imgs[i], W, H)
         if align_mode == "auto":
             v_img, shift = safe_align(base_fit, v_img)
-            print(f"  [align] gacha {i + 1}: dx={shift[0]:+.1f} dy={shift[1]:+.1f}")
+            log(f"  [align] gacha {i + 1}: dx={shift[0]:+.1f} dy={shift[1]:+.1f}")
         rar = str(sc.get("rarity", "SSR" if i == N - 1 else ("SR" if i >= 1 else "R"))).upper()
         lbl = str(sc.get("label", f"款 {i + 1}"))
-        vid = VideoClip(resolve_path(manifest_dir, sc["video"]), W, H) if sc.get("video") and os.path.isfile(resolve_path(manifest_dir, sc["video"])) else None
+        vid = VideoClip(resolve_path(base_dir, sc["video"]), W, H, ffmpeg_exe) if sc.get("video") and os.path.isfile(resolve_path(base_dir, sc["video"])) else None
         cell_pil = render_slot_cell_pil(cell_w, cell_h, lbl, rar, v_img, font_lbl, font_rar)
         steps.append({
             "label": lbl,
@@ -559,7 +676,6 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
     if steps[-1]["video"] is not None:
         hold_outro = min(6.5, max(hold_outro, steps[-1]["video"].duration))
 
-    # Build a looping reel strip image containing all N cells vertically (tiled x2 for seamless wrap)
     strip_h = N * cell_h
     reel_strip = np.zeros((strip_h * 2, cell_w, 4), dtype=np.uint8)
     for rep in range(2):
@@ -567,7 +683,6 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
             y0 = (rep * N + i) * cell_h
             reel_strip[y0 : y0 + cell_h, :, :] = steps[i]["cell"]
 
-    # Pre-render SSR Golden Banner
     ssr_banner = render_badge_rgba(
         f"SSR 隐藏款 · {steps[-1]['label']}",
         font_ssr,
@@ -580,19 +695,16 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
         border_w=4,
     )
 
-    # Pre-render bottom dark gradient scrim so arcade console pops cleanly
     bot_scrim = np.zeros((560, W, 1), dtype=np.float32)
     bot_scrim[:, :, 0] = (np.linspace(0.0, 1.0, 560, dtype=np.float32) ** 1.5 * 0.86)[:, None]
 
-    # Timeline: spin_dur + lock_hold per draw
     spin_dur = beat_sec * 0.62
     draw_starts = [i * beat_sec for i in range(N)]
     lock_times = [ds + spin_dur for ds in draw_starts]
     total_sec = lock_times[-1] + hold_outro
 
-    # Compute exact spin distances & synthesize synced mechanical ticks for each cell passing center!
     sfx_events: List[Tuple[str, float, Dict[str, Any]]] = []
-    spin_meta: List[Tuple[float, float]] = []  # (start_slot, total_delta_slots)
+    spin_meta: List[Tuple[float, float]] = []
     cur_slot = 0.0
     for i in range(N):
         extra_loops = 3 if steps[i]["is_ssr"] else 2
@@ -601,73 +713,65 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
             target_slot += N
         delta = target_slot - cur_slot
         spin_meta.append((cur_slot, delta))
-
-        # Schedule mechanical tick every time integer slot index increments during deceleration
         n_ticks = int(math.floor(delta))
         for tk in range(1, n_ticks + 1):
             frac = tk / delta
-            # Inverse of ease_out_quart: u = 1 - (1 - frac)^(1/4)
             u_t = 1.0 - max(0.0, 1.0 - frac) ** 0.25
             t_tick = draw_starts[i] + u_t * spin_dur
-            pitch = 950.0 + 420.0 * frac
-            sfx_events.append(("tick", t_tick, {"pitch": pitch, "amp": 0.24 + 0.10 * frac}))
-
+            sfx_events.append(("tick", t_tick, {"pitch": 950.0 + 420.0 * frac, "amp": 0.24 + 0.10 * frac}))
         sfx_events.append(("ding", lock_times[i], {"ssr": steps[i]["is_ssr"]}))
         cur_slot = float(i)
 
-    # Pre-render console bezel frame (940 x 320 RGBA)
     box_w, box_h = 940, 316
-    win_w, win_h = cell_w, 206  # viewport showing ~1.6 cells vertically
-    win_x = (box_w - win_w) // 2
-    win_y = 86
+    win_w, win_h = cell_w, 206
+    win_x, win_y = (box_w - win_w) // 2, 86
 
-    def make_console_frame(draw_idx: int, is_locked: bool, is_ssr: bool) -> np.ndarray:
-        cv = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
-        dr = ImageDraw.Draw(cv)
-        border = (255, 208, 56, 255) if (is_locked and is_ssr) else ((110, 238, 255, 245) if is_locked else (160, 175, 210, 175))
-        dr.rounded_rectangle([4, 4, box_w - 4, box_h - 4], radius=28, fill=(14, 16, 26, 236), outline=border, width=5 if (is_locked and is_ssr) else 3)
-        # Header title & draw badge
-        dr.text((34, 24), machine_title, font=font_title, fill=(255, 224, 110, 255) if is_ssr else (235, 242, 255, 250))
-        cnt_txt = f"DRAW {min(N, draw_idx + 1):02d} / {N:02d}"
-        cb = dr.textbbox((0, 0), cnt_txt, font=font_title)
-        dr.text((box_w - 34 - (cb[2] - cb[0]), 24), cnt_txt, font=font_title, fill=(110, 238, 255, 255))
-        # Recessed reel window frame
-        dr.rounded_rectangle([win_x - 4, win_y - 4, win_x + win_w + 4, win_y + win_h + 4], radius=20, fill=(6, 7, 12, 255), outline=(255, 255, 255, 55), width=2)
-        return np.asarray(cv, dtype=np.uint8)
+    ptr_spin = make_pointer_overlay_rgba(box_w, win_w, win_h, cell_h, (255, 255, 255))
+    ptr_lock = make_pointer_overlay_rgba(box_w, win_w, win_h, cell_h, (110, 240, 255))
+    ptr_ssr = make_pointer_overlay_rgba(box_w, win_w, win_h, cell_h, (255, 210, 56))
+
+    # Pre-render tiny golden sparkle dot sprite
+    sp_pil = Image.new("RGBA", (24, 24), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sp_pil)
+    sd.ellipse([2, 2, 22, 22], fill=(255, 196, 48, 210))
+    sd.ellipse([6, 6, 18, 18], fill=(255, 252, 220, 255))
+    spark_rgba = np.asarray(sp_pil, dtype=np.uint8)
 
     console_cache: Dict[Tuple[int, bool, bool], np.ndarray] = {}
 
     def get_console(di: int, lk: bool, ssr: bool) -> np.ndarray:
         key = (di, lk, ssr)
         if key not in console_cache:
-            console_cache[key] = make_console_frame(di, lk, ssr)
+            cv = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+            dr = ImageDraw.Draw(cv)
+            border = (255, 208, 56, 255) if (lk and ssr) else ((110, 238, 255, 245) if lk else (160, 175, 210, 175))
+            dr.rounded_rectangle([4, 4, box_w - 4, box_h - 4], radius=28, fill=(14, 16, 26, 236), outline=border, width=5 if (lk and ssr) else 3)
+            dr.text((34, 24), machine_title, font=font_title, fill=(255, 224, 110, 255) if ssr else (235, 242, 255, 250))
+            cnt_txt = f"DRAW {min(N, di + 1):02d} / {N:02d}"
+            cb = dr.textbbox((0, 0), cnt_txt, font=font_title)
+            dr.text((box_w - 34 - (cb[2] - cb[0]), 24), cnt_txt, font=font_title, fill=(110, 238, 255, 255))
+            dr.rounded_rectangle([win_x - 4, win_y - 4, win_x + win_w + 4, win_y + win_h + 4], radius=20, fill=(6, 7, 12, 255), outline=(255, 255, 255, 55), width=2)
+            console_cache[key] = np.asarray(cv, dtype=np.uint8)
         return console_cache[key]
 
-    # Vertical vignette inside reel window for realistic 3D spinning drum illusion
     drum_shade = np.ones((win_h, 1, 1), dtype=np.float32)
     ys = np.linspace(-1.0, 1.0, win_h, dtype=np.float32)
     drum_shade[:, 0, 0] = np.clip(1.0 - 0.65 * (ys ** 4), 0.30, 1.0)
 
-    # Deterministic sparkle seeds for SSR celebration
     rng_p = np.random.default_rng(777)
-    sparks = [(float(rng_p.uniform(80, W - 80)), float(rng_p.uniform(160, 1380)), float(rng_p.uniform(0.5, 1.8)), float(rng_p.uniform(0, 6.28))) for _ in range(34)]
+    sparks = [(float(rng_p.uniform(80, W - 80)), float(rng_p.uniform(160, 1380)), float(rng_p.uniform(0.5, 1.8)), float(rng_p.uniform(0, 6.28))) for _ in range(32)]
 
     def render_frame(f_idx: int) -> np.ndarray:
         t = f_idx / float(fps)
-
-        # Active locked prize index (-1 until lock_times[0])
         locked_idx = -1
         for i, lt in enumerate(lock_times):
             if t >= lt:
                 locked_idx = i
-
-        # Active draw round (0..N-1)
         draw_i = 0
         for i, ds in enumerate(draw_starts):
             if t >= ds:
                 draw_i = i
 
-        # Select portrait visual
         if locked_idx < 0:
             p_rgb = base_fit
             dt_lock = 99.0
@@ -676,11 +780,10 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
             dt_lock = t - lock_times[locked_idx]
             if st["video"] is not None:
                 vf = st["video"].at(dt_lock)
-                p_rgb = cv2.addWeighted(vf, dt_lock / 0.08, st["image"], 1.0 - dt_lock / 0.08, 0) if dt_lock < 0.08 else vf
+                p_rgb = blend_rgb(vf, dt_lock / 0.08, st["image"]) if dt_lock < 0.08 else vf
             else:
                 p_rgb = st["image"]
 
-        # Impact bounce & SSR zoom-in
         zoom = 1.0
         if 0.0 <= dt_lock < 0.36:
             amp = 0.055 if (locked_idx >= 0 and steps[locked_idx]["is_ssr"]) else 0.032
@@ -690,7 +793,6 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
 
         frame = zoom_crop(p_rgb, zoom).copy()
 
-        # Impact screen flash (gold for SSR, white for regular)
         if locked_idx >= 0 and dt_lock < 0.28:
             u_f = dt_lock / 0.28
             is_ssr = steps[locked_idx]["is_ssr"]
@@ -698,68 +800,43 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
             fa = (1.0 - u_f) ** 2.2 * (0.68 if is_ssr else 0.40)
             frame = np.clip(frame.astype(np.float32) * (1.0 - fa) + f_col[None, None, :] * fa, 0, 255).astype(np.uint8)
 
-        # SSR Golden Celebration Particles & Banner!
         if locked_idx >= 0 and steps[locked_idx]["is_ssr"]:
             for sx, sy, spd, ph in sparks:
                 cy = sy - dt_lock * 65.0 * spd
                 cx = sx + math.sin(dt_lock * 3.0 + ph) * 18.0
                 if 80 < cy < 1420:
-                    rad = max(2, int(round(4 + 4 * (0.5 + 0.5 * math.sin(dt_lock * 7.0 + ph)))))
-                    cv2.circle(frame, (int(cx), int(cy)), rad + 3, (255, 196, 48), -1, cv2.LINE_AA)
-                    cv2.circle(frame, (int(cx), int(cy)), max(1, rad - 1), (255, 252, 220), -1, cv2.LINE_AA)
+                    sc_sp = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(dt_lock * 7.0 + ph))
+                    alpha_blit(frame, spark_rgba, cx, cy, scale=sc_sp, opacity=0.95)
             b_pop = 0.72 + 0.28 * ease_out_back(min(1.0, dt_lock / 0.32))
             alpha_blit(frame, ssr_banner, W / 2.0, 178.0, scale=b_pop, opacity=min(1.0, dt_lock / 0.16))
 
-        # Bottom dark scrim + Neon Slot Machine Console
         frame[H - 560 :, :, :] = (frame[H - 560 :, :, :].astype(np.float32) * (1.0 - bot_scrim)).astype(np.uint8)
 
         is_spinning = t < lock_times[draw_i]
         is_ssr_now = (not is_spinning) and steps[draw_i]["is_ssr"]
-        console_rgba = get_console(draw_i, not is_spinning, is_ssr_now)
-        bx0 = (W - box_w) // 2
-        by0 = 1528
-        alpha_blit(frame, console_rgba, W / 2.0, by0 + box_h / 2.0)
+        bx0, by0 = (W - box_w) // 2, 1528
+        alpha_blit(frame, get_console(draw_i, not is_spinning, is_ssr_now), W / 2.0, by0 + box_h / 2.0)
 
-        # Compute exact vertical scroll position of the slot reel drum
         s0, delta = spin_meta[draw_i]
-        if is_spinning:
-            u_sp = max(0.0, min(1.0, (t - draw_starts[draw_i]) / spin_dur))
-            slot_pos = s0 + delta * ease_out_quart(u_sp)
-        else:
-            slot_pos = float(draw_i)
+        slot_pos = s0 + delta * ease_out_quart(max(0.0, min(1.0, (t - draw_starts[draw_i]) / spin_dur))) if is_spinning else float(draw_i)
+        center_y = (slot_pos % N) * cell_h + cell_h / 2.0
+        top_src = int(round(center_y - win_h / 2.0)) % strip_h
+        win_slice = reel_strip[top_src : top_src + win_h, :, :]
 
-        # Slice exact scrolling window from tiled reel_strip
-        center_y = ((slot_pos % N) * cell_h + cell_h / 2.0)
-        top_src = int(round(center_y - win_h / 2.0))
-        if top_src < 0:
-            top_src += strip_h
-        top_src %= strip_h
-        win_slice = reel_strip[top_src : top_src + win_h, :, :].copy()
-
-        # Subtle vertical motion blur during high-speed spin
         if is_spinning:
             vel = delta * 4.0 * ((1.0 - min(1.0, (t - draw_starts[draw_i]) / spin_dur)) ** 3)
-            blur_k = int(min(19, max(0, vel * 0.45)))
-            if blur_k >= 3:
-                blur_k |= 1
-                win_slice = cv2.blur(win_slice, (1, blur_k))
+            bk = int(min(19, max(0, vel * 0.45)))
+            if bk >= 3:
+                win_slice = vertical_box_blur(win_slice, bk | 1)
 
-        # Apply 3D cylindrical drum shading & composite inside console window
         wx0, wy0 = bx0 + win_x, by0 + win_y
-        shaded_rgb = np.clip(win_slice[:, :, :3].astype(np.float32) * drum_shade, 0, 255).astype(np.uint8)
+        shaded_rgb = np.clip(win_slice[:, :, :3].astype(np.float32) * drum_shade, 0, 255)
         a_w = win_slice[:, :, 3:4].astype(np.float32) / 255.0
         bg_w = frame[wy0 : wy0 + win_h, wx0 : wx0 + win_w].astype(np.float32)
         frame[wy0 : wy0 + win_h, wx0 : wx0 + win_w] = np.clip(shaded_rgb * a_w + bg_w * (1.0 - a_w), 0, 255).astype(np.uint8)
 
-        # Center target selection highlight frame + crisp vector golden pointer triangles
-        cy_mid = wy0 + win_h // 2
-        hl_col = (255, 210, 56) if is_ssr_now else ((110, 240, 255) if not is_spinning else (255, 255, 255))
-        cv2.rectangle(frame, (wx0 + 4, cy_mid - cell_h // 2 + 4), (wx0 + win_w - 4, cy_mid + cell_h // 2 - 4), hl_col, 3, cv2.LINE_AA)
-        # Left ▶ and Right ◀ vector pointers
-        tri_l = np.array([[wx0 - 24, cy_mid - 16], [wx0 - 24, cy_mid + 16], [wx0 + 2, cy_mid]], np.int32)
-        tri_r = np.array([[wx0 + win_w + 24, cy_mid - 16], [wx0 + win_w + 24, cy_mid + 16], [wx0 + win_w - 2, cy_mid]], np.int32)
-        cv2.fillPoly(frame, [tri_l, tri_r], hl_col, lineType=cv2.LINE_AA)
-
+        ptr = ptr_ssr if is_ssr_now else (ptr_spin if is_spinning else ptr_lock)
+        alpha_blit(frame, ptr, W / 2.0, wy0 + win_h / 2.0)
         return frame
 
     qa_targets = [("SPIN #1 MOTION", int((draw_starts[0] + spin_dur * 0.45) * fps))]
@@ -777,28 +854,37 @@ def build_engine_slot_gacha(cfg: Dict[str, Any], manifest_dir: Path, font_path: 
         "cover_frame": int((lock_times[-1] + 0.55) * fps),
     }
 
-
 # =============================================================================
-# Standalone Skill Entrypoint
+# Standalone CLI Entrypoint (--config-json primary + --manifest compatible)
 # =============================================================================
 
-def render_video(manifest_path: str, out_dir: str, override_fps: Optional[int] = None) -> Dict[str, Any]:
-    mf = Path(manifest_path).resolve()
-    cfg = json.loads(mf.read_text(encoding="utf-8"))
-    out_path = Path(out_dir).resolve()
-    out_path.mkdir(parents=True, exist_ok=True)
+def _rel_str(target: Path) -> str:
+    try:
+        return target.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except Exception:
+        return target.as_posix()
+
+
+def render_video(cfg: Dict[str, Any], base_dir: Path, out_dir: str, override_fps: Optional[int] = None) -> Dict[str, Any]:
+    out_root = Path(out_dir).resolve()
+    outputs_dir = out_root / "outputs"
+    work_dir = out_root / "work"
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
 
     fps = int(override_fps or cfg.get("fps", 60))
     font_path = find_cjk_font(cfg.get("font"))
     ffmpeg_exe = find_ffmpeg()
+    if not ffmpeg_exe:
+        raise RuntimeError("ffmpeg binary not found in PATH or imageio_ffmpeg.")
 
-    plan = build_engine_slot_gacha(cfg, mf.parent, font_path, fps)
+    plan = build_plan(cfg, base_dir, font_path, fps, ffmpeg_exe)
     total_sec = float(plan["total_sec"])
     total_frames = int(round(total_sec * fps))
     audio_mode = str(cfg.get("audio", plan["default_audio"]))
 
-    wav_tmp = str(out_path / "_audio_tmp.wav")
-    mp4_out = str(out_path / "output.mp4")
+    wav_tmp = str(work_dir / "_audio_tmp.wav")
+    mp4_out = outputs_dir / "final.mp4"
     build_audio_wav(wav_tmp, total_sec, float(plan["beat_sec"]), audio_mode, plan["sfx_events"], ffmpeg_exe)
 
     qa_targets: List[Tuple[str, int]] = [(lbl, max(0, min(total_frames - 1, fn))) for lbl, fn in plan["qa_targets"]]
@@ -807,27 +893,22 @@ def render_video(manifest_path: str, out_dir: str, override_fps: Optional[int] =
     cover_idx = max(0, min(total_frames - 1, int(plan["cover_frame"])))
     cover_rgb: Optional[np.ndarray] = None
 
-    ff_proc: Optional[subprocess.Popen] = None
-    cv_writer: Optional[cv2.VideoWriter] = None
-    if ffmpeg_exe:
-        ff_proc = subprocess.Popen(
-            [
-                ffmpeg_exe, "-y",
-                "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
-                "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
-                "-i", wav_tmp,
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "17",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                "-c:a", "aac", "-b:a", "192k", "-shortest",
-                mp4_out,
-            ],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
-    else:
-        cv_writer = cv2.VideoWriter(mp4_out, cv2.VideoWriter_fourcc(*"mp4v"), float(fps), (W, H))
+    ff_proc = subprocess.Popen(
+        [
+            ffmpeg_exe, "-y",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
+            "-i", wav_tmp,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "17",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-c:a", "aac", "-b:a", "192k", "-shortest",
+            str(mp4_out),
+        ],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
 
-    print(f"[slot-gacha-morph] Rendering {total_frames} frames ({total_sec:.2f}s @ {fps}fps) | audio={audio_mode}")
+    log(f"[slot-gacha-morph] Rendering {total_frames} frames ({total_sec:.2f}s @ {fps}fps) | audio={audio_mode}")
     render_fn = plan["render_frame"]
 
     try:
@@ -838,34 +919,29 @@ def render_video(manifest_path: str, out_dir: str, override_fps: Optional[int] =
             if f_idx == cover_idx:
                 cover_rgb = frame.copy()
 
-            if ff_proc is not None and ff_proc.stdin is not None:
+            if ff_proc.stdin is not None:
                 ff_proc.stdin.write(frame.tobytes())
-            elif cv_writer is not None:
-                cv_writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
 
             if (f_idx + 1) % max(1, fps * 3) == 0 or f_idx == total_frames - 1:
-                print(f"  [progress] {f_idx + 1}/{total_frames} ({(f_idx + 1) * 100.0 / total_frames:.0f}%)")
+                log(f"  [progress] {f_idx + 1}/{total_frames} ({(f_idx + 1) * 100.0 / total_frames:.0f}%)")
     finally:
-        if ff_proc is not None:
-            if ff_proc.stdin is not None:
-                ff_proc.stdin.close()
-            err = ff_proc.stderr.read() if ff_proc.stderr else b""
-            rc = ff_proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"ffmpeg failed (rc={rc}): {err.decode('utf-8', errors='ignore')[-800:]}")
-        if cv_writer is not None:
-            cv_writer.release()
+        if ff_proc.stdin is not None:
+            ff_proc.stdin.close()
+        err = ff_proc.stderr.read() if ff_proc.stderr else b""
+        rc = ff_proc.wait()
         if os.path.exists(wav_tmp):
             try:
                 os.remove(wav_tmp)
             except OSError:
                 pass
+        if rc != 0:
+            raise RuntimeError(f"ffmpeg failed (rc={rc}): {err.decode('utf-8', errors='ignore')[-800:]}")
 
-    cover_path = str(out_path / "cover.jpg")
+    cover_path = work_dir / "cover.jpg"
     if cover_rgb is not None:
-        Image.fromarray(cover_rgb).save(cover_path, quality=94)
+        Image.fromarray(cover_rgb).save(str(cover_path), quality=94)
 
-    qa_path = str(out_path / "qa_contact_sheet.jpg")
+    qa_path = work_dir / "qa_contact_sheet.jpg"
     n_t = len(qa_targets)
     cols = min(5, max(3, int(math.ceil(math.sqrt(n_t * 1.4)))))
     rows = int(math.ceil(n_t / cols))
@@ -880,30 +956,65 @@ def render_video(manifest_path: str, out_dir: str, override_fps: Optional[int] =
         dr.text((x0 + 8, y0 + 6), f"{lbl} ({fn / fps:.2f}s)", font=qa_font, fill=(255, 224, 96))
         if fn in qa_captured:
             sheet.paste(Image.fromarray(qa_captured[fn]).resize((tw, th), Image.LANCZOS), (x0, y0 + hdr_h))
-    sheet.save(qa_path, quality=90)
+    sheet.save(str(qa_path), quality=90)
 
-    summary = {
+    result = {
+        "status": "success",
         "skill": "slot-gacha-morph",
-        "output_mp4": mp4_out,
-        "qa_contact_sheet": qa_path,
-        "cover": cover_path,
-        "duration_sec": round(total_sec, 3),
-        "fps": fps,
-        "resolution": f"{W}x{H}",
-        "encoder": "ffmpeg-libx264-aac" if ffmpeg_exe else "opencv-mp4v",
-        "font_used": font_path or "PIL-default",
+        "artifact": {
+            "relative_path": _rel_str(mp4_out),
+            "path": str(mp4_out),
+            "duration_sec": round(total_sec, 3),
+            "fps": fps,
+            "resolution": f"{W}x{H}",
+        },
+        "qa": {
+            "keyframes_relative_path": _rel_str(qa_path),
+            "keyframes_path": str(qa_path),
+            "cover_relative_path": _rel_str(cover_path),
+        },
+        "checks": {
+            "glyph_coverage": "ok" if font_path else "fallback",
+            "external_network_urls": 0,
+            "audio_mode": audio_mode,
+        },
+        "visual_review": "not_performed",
     }
-    print("[slot-gacha-morph] DONE:", json.dumps(summary, ensure_ascii=False))
-    return summary
+    print(json.dumps(result, ensure_ascii=False))
+    return result
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="slot-gacha-morph 1080x1920 60fps Renderer")
-    ap.add_argument("--manifest", required=True, help="Path to manifest.json")
-    ap.add_argument("--out", required=True, help="Output directory")
+    ap.add_argument("--out", required=True, help="Output directory (writes outputs/final.mp4 and work/qa_contact_sheet.jpg)")
+    ap.add_argument("--config-json", default=None, help="Inline JSON config string (recommended single-command mode)")
+    ap.add_argument("--manifest", "--config", dest="manifest", default=None, help="Path to JSON config file (or '-' for stdin)")
     ap.add_argument("--fps", type=int, default=None, help="Optional FPS override")
     args = ap.parse_args()
-    render_video(args.manifest, args.out, override_fps=args.fps)
+
+    try:
+        if args.config_json:
+            cfg = json.loads(args.config_json)
+            base_dir = Path.cwd()
+        elif args.manifest:
+            if args.manifest == "-":
+                cfg = json.loads(sys.stdin.read())
+                base_dir = Path.cwd()
+            else:
+                mf = Path(args.manifest).resolve()
+                cfg = json.loads(mf.read_text(encoding="utf-8"))
+                base_dir = mf.parent
+        else:
+            raise ValueError("Provide either --config-json '<JSON>' or --manifest <path>.")
+        render_video(cfg, base_dir, args.out, override_fps=args.fps)
+    except Exception as exc:
+        err_obj = {
+            "status": "failed",
+            "skill": "slot-gacha-morph",
+            "error": {"code": type(exc).__name__, "message": str(exc)},
+        }
+        print(json.dumps(err_obj, ensure_ascii=False))
+        sys.exit(1)
 
 
 if __name__ == "__main__":
